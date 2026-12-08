@@ -13,6 +13,9 @@
           {{ item.label }}
         </RouterLink>
         <div class="nav-divider"></div>
+        <RouterLink to="/transfer" class="nav-item nav-transfer">
+          换机接收
+        </RouterLink>
         <RouterLink to="/sync" class="nav-item nav-sync">
           <span class="sync-dot" :class="isOnline ? 'online' : 'offline'"></span>
           离线同步

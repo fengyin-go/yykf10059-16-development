@@ -53,6 +53,10 @@
           <strong>巡检看板</strong>
           <span>跨模块进度监控与告警</span>
         </a>
+        <a href="/transfer" class="quick-link-card">
+          <strong>换机接收</strong>
+          <span>旧机打包、新机离线导入与逐条接收清单</span>
+        </a>
         <a href="/sync" class="quick-link-card">
           <strong>离线同步</strong>
           <span>管理离线队列与网络状态</span>

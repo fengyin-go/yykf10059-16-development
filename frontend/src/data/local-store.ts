@@ -1,13 +1,17 @@
 import { SEED_ROWS } from './seed'
 import type { EntryRow, OfflineQueueItem, CrossModuleLink } from './types'
+import type { TransferReceipt, TransferSignature } from '@/domain/transfer/types'
 
 // ── IndexedDB 离线持久化层 ──
 const DB_NAME = 'patrol-notes-db'
-const DB_VERSION = 2
+const DB_VERSION = 3
 const ENTRIES_STORE = 'entries'
 const QUEUE_STORE = 'offline-queue'
 const LINKS_STORE = 'cross-links'
 const SYNC_STORE = 'sync-meta'
+const TRANSFER_RECEIPTS_STORE = 'transfer-receipts'
+const TRANSFER_SIGS_STORE = 'transfer-signatures'
+const TRANSFER_META_STORE = 'transfer-meta'
 
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
@@ -39,6 +43,22 @@ function openDB(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(SYNC_STORE)) {
         db.createObjectStore(SYNC_STORE, { keyPath: 'key' })
+      }
+      // v3：换机接收清单、签字证据与设备标识
+      if (!db.objectStoreNames.contains(TRANSFER_RECEIPTS_STORE)) {
+        const receiptStore = db.createObjectStore(TRANSFER_RECEIPTS_STORE, { keyPath: 'id' })
+        receiptStore.createIndex('packageId', 'packageId')
+        receiptStore.createIndex('itemKey', 'itemKey', { unique: true })
+        receiptStore.createIndex('receiptNo', 'receiptNo', { unique: true })
+        receiptStore.createIndex('status', 'status')
+      }
+      if (!db.objectStoreNames.contains(TRANSFER_SIGS_STORE)) {
+        const sigStore = db.createObjectStore(TRANSFER_SIGS_STORE, { keyPath: 'id' })
+        sigStore.createIndex('receiptId', 'receiptId')
+        sigStore.createIndex('snapshotHash', 'snapshotHash')
+      }
+      if (!db.objectStoreNames.contains(TRANSFER_META_STORE)) {
+        db.createObjectStore(TRANSFER_META_STORE, { keyPath: 'key' })
       }
     }
     request.onsuccess = (event) => {
@@ -100,19 +120,27 @@ async function idbGetAll(storeName: string): Promise<unknown[]> {
 // ── localStorage 回退 ──
 const STORAGE_KEY = 'patrol-notes:entries'
 
+/** 兼容浏览器 window 与无 window 的全局 localStorage（含离线测试环境） */
+function storage(): Storage | null {
+  if (typeof window !== 'undefined' && window.localStorage) return window.localStorage
+  const g = globalThis as unknown as { localStorage?: Storage }
+  return g.localStorage ?? null
+}
+
 function readStorage(): Record<string, EntryRow[]> {
   const fallback = clone(SEED_ROWS)
-  if (typeof window === 'undefined' || !window.localStorage) return fallback
-  const raw = window.localStorage.getItem(STORAGE_KEY)
+  const ls = storage()
+  if (!ls) return fallback
+  const raw = ls.getItem(STORAGE_KEY)
   if (!raw) {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(fallback))
+    ls.setItem(STORAGE_KEY, JSON.stringify(fallback))
     return fallback
   }
   try {
     const parsed = JSON.parse(raw) as Record<string, EntryRow[]>
     return { ...fallback, ...parsed }
   } catch {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(fallback))
+    ls.setItem(STORAGE_KEY, JSON.stringify(fallback))
     return fallback
   }
 }
@@ -138,15 +166,12 @@ async function ensureCache(): Promise<Record<string, EntryRow[]>> {
 
 async function persistCache(): Promise<void> {
   if (!cache) return
+  const ls = storage()
   try {
     await idbPut(ENTRIES_STORE, { key: 'entries', value: cache })
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(cache))
-    }
+    ls?.setItem(STORAGE_KEY, JSON.stringify(cache))
   } catch {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(cache))
-    }
+    ls?.setItem(STORAGE_KEY, JSON.stringify(cache))
   }
 }
 
@@ -179,6 +204,11 @@ export async function resetRows(key: string): Promise<EntryRow[]> {
 
 export function storageKey(): string {
   return STORAGE_KEY
+}
+
+/** 复位内存缓存：仅供测试切换种子数据使用，业务流程不应调用 */
+export function __resetEntriesCache(): void {
+  cache = null
 }
 
 // ── 离线队列管理 ──
@@ -270,5 +300,157 @@ export async function setSyncMeta(key: string, lastSynced: number): Promise<void
     await idbPut(SYNC_STORE, { key, lastSynced })
   } catch {
     // ignore
+  }
+}
+
+// ── 换机接收：设备标识 ──
+const DEVICE_META_KEY = 'patrol-notes:device'
+const RECEIPTS_LS_KEY = 'patrol-notes:transfer-receipts'
+const SIGS_LS_KEY = 'patrol-notes:transfer-signatures'
+const RECEIPT_SEQ_KEY = 'receipt-seq'
+
+export type DeviceIdentity = { deviceId: string; deviceName: string; createdAt: number }
+
+function randomDeviceId(): string {
+  const rand = typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID().replace(/-/g, '')
+    : `dev-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  return rand
+}
+
+/** 每台手机首次使用换机功能时生成固定设备标识，之后不变 */
+export async function getDeviceIdentity(): Promise<DeviceIdentity> {
+  try {
+    const stored = await idbGet(TRANSFER_META_STORE, DEVICE_META_KEY) as DeviceIdentity | undefined
+    if (stored?.deviceId) return stored
+    const identity = { deviceId: randomDeviceId(), deviceName: `巡检设备-${randomDeviceId().slice(0, 6)}`, createdAt: Date.now() }
+    await idbPut(TRANSFER_META_STORE, { key: DEVICE_META_KEY, ...identity })
+    return identity
+  } catch {
+    return getDeviceIdentitySync()
+  }
+}
+
+export function getDeviceIdentitySync(): DeviceIdentity {
+  const ls = storage()
+  if (ls) {
+    const raw = ls.getItem(DEVICE_META_KEY)
+    if (raw) {
+      try {
+        return JSON.parse(raw) as DeviceIdentity
+      } catch {
+        // fallthrough
+      }
+    }
+    const identity = { deviceId: randomDeviceId(), deviceName: `巡检设备-${randomDeviceId().slice(0, 6)}`, createdAt: Date.now() }
+    ls.setItem(DEVICE_META_KEY, JSON.stringify(identity))
+    return identity
+  }
+  return { deviceId: randomDeviceId(), deviceName: '无设备环境', createdAt: Date.now() }
+}
+
+function readReceiptsFallback(): TransferReceipt[] {
+  const ls = storage()
+  if (!ls) return []
+  try {
+    return JSON.parse(ls.getItem(RECEIPTS_LS_KEY) ?? '[]') as TransferReceipt[]
+  } catch {
+    return []
+  }
+}
+
+function writeReceiptsFallback(rows: TransferReceipt[]): void {
+  storage()?.setItem(RECEIPTS_LS_KEY, JSON.stringify(rows))
+}
+
+function readSigsFallback(): TransferSignature[] {
+  const ls = storage()
+  if (!ls) return []
+  try {
+    return JSON.parse(ls.getItem(SIGS_LS_KEY) ?? '[]') as TransferSignature[]
+  } catch {
+    return []
+  }
+}
+
+function writeSigsFallback(rows: TransferSignature[]): void {
+  storage()?.setItem(SIGS_LS_KEY, JSON.stringify(rows))
+}
+
+// ── 换机接收：接收清单 ──
+
+export async function listTransferReceipts(): Promise<TransferReceipt[]> {
+  try {
+    const rows = (await idbGetAll(TRANSFER_RECEIPTS_STORE)) as TransferReceipt[]
+    return rows.sort((a, b) => a.firstReceivedAt - b.firstReceivedAt)
+  } catch {
+    return readReceiptsFallback()
+  }
+}
+
+export async function getTransferReceipt(itemKey: string): Promise<TransferReceipt | undefined> {
+  const rows = await listTransferReceipts()
+  return rows.find((r) => r.itemKey === itemKey)
+}
+
+export async function saveTransferReceipt(receipt: TransferReceipt): Promise<void> {
+  try {
+    await idbPut(TRANSFER_RECEIPTS_STORE, receipt)
+  } catch {
+    const rows = readReceiptsFallback().filter((r) => r.id !== receipt.id)
+    rows.push(receipt)
+    writeReceiptsFallback(rows)
+  }
+}
+
+export async function saveTransferReceipts(receipts: TransferReceipt[]): Promise<void> {
+  try {
+    const db = await openDB()
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(TRANSFER_RECEIPTS_STORE, 'readwrite')
+      const store = tx.objectStore(TRANSFER_RECEIPTS_STORE)
+      for (const receipt of receipts) store.put(receipt)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error)
+    })
+  } catch {
+    writeReceiptsFallback(receipts)
+  }
+}
+
+/** 接收编号序列：只增不减，重复导入不消耗新号 */
+export async function nextReceiptSeq(): Promise<number> {
+  try {
+    const meta = (await idbGet(TRANSFER_META_STORE, RECEIPT_SEQ_KEY)) as { key: string; seq: number } | undefined
+    const seq = (meta?.seq ?? 0) + 1
+    await idbPut(TRANSFER_META_STORE, { key: RECEIPT_SEQ_KEY, seq })
+    return seq
+  } catch {
+    const ls = storage()
+    if (!ls) return Date.now()
+    const seq = Number(ls.getItem(RECEIPT_SEQ_KEY) ?? '0') + 1
+    ls.setItem(RECEIPT_SEQ_KEY, String(seq))
+    return seq
+  }
+}
+
+// ── 换机接收：签字证据（只追加） ──
+
+export async function listTransferSignatures(): Promise<TransferSignature[]> {
+  try {
+    const rows = (await idbGetAll(TRANSFER_SIGS_STORE)) as TransferSignature[]
+    return rows.sort((a, b) => a.signedAt - b.signedAt)
+  } catch {
+    return readSigsFallback()
+  }
+}
+
+export async function appendTransferSignature(signature: TransferSignature): Promise<void> {
+  try {
+    await idbPut(TRANSFER_SIGS_STORE, signature)
+  } catch {
+    const rows = readSigsFallback()
+    rows.push(signature)
+    writeSigsFallback(rows)
   }
 }
